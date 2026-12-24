@@ -29,6 +29,7 @@ private final class LocalLiveStreamServer {
     private var _requests: [Request] = []
     private var connections: [NWConnection] = []
     private let contentLength: Int?
+    private let contentType: String
     /// Number of chunks to send on each streaming connection before dropping it, by connection index.
     private let chunksBeforeDrop: (Int) -> Int?
     private let drop: Drop
@@ -41,9 +42,11 @@ private final class LocalLiveStreamServer {
 
     var port: UInt16 { listener.port?.rawValue ?? 0 }
 
-    init(drop: Drop, contentLength: Int? = nil, chunksBeforeDrop: @escaping (Int) -> Int?) throws {
+    init(drop: Drop, contentLength: Int? = nil, contentType: String = "audio/mpeg",
+         chunksBeforeDrop: @escaping (Int) -> Int?) throws {
         self.drop = drop
         self.contentLength = contentLength
+        self.contentType = contentType
         self.chunksBeforeDrop = chunksBeforeDrop
         listener = try NWListener(using: .tcp, on: .any)
     }
@@ -79,14 +82,14 @@ private final class LocalLiveStreamServer {
             self._requests.append(Request(head: head, receivedAt: .now()))
             self.lock.unlock()
 
-            var header = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nServer: Icecast 2.4.4\r\nicy-name: Test\r\nCache-Control: no-cache\r\n"
+            var header = "HTTP/1.1 200 OK\r\nContent-Type: \(self.contentType)\r\nServer: Icecast 2.4.4\r\nicy-name: Test\r\nCache-Control: no-cache\r\n"
             if let contentLength = self.contentLength {
                 header += "Content-Length: \(contentLength)\r\n"
             }
             header += "Connection: close\r\n\r\n"
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
 
-            // The source's first open sends a short probe (Range: bytes=0-1) and
+            // Only an MP4 open sends a short probe (Range: bytes=0-1) and
             // cancels it; only full requests count as streaming connections.
             let isProbe = head.contains("Range: bytes=0-1")
             let limit: Int?
@@ -184,7 +187,7 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
 
     /// A live stream whose connection is closed cleanly after it has been
     /// playing (as happens on a network handover) is reopened right away,
-    /// without the probe request, and is not reported as the end of the file.
+    /// and is not reported as the end of the file.
     func testCleanlyClosedLiveStreamReconnectsImmediately() throws {
         // First streaming connection: about 0.4 s of data, then a clean close.
         let server = try LocalLiveStreamServer(drop: .clean) { index in index == 0 ? 20 : nil }
@@ -208,9 +211,7 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         let expectedFirstConnectionNanos: UInt64 = 20 * 20_000_000
         XCTAssertLessThan(gapNanos, expectedFirstConnectionNanos + 600_000_000)
 
-        // A reopen with known headers goes straight to the stream: one probe in total.
-        let probes = server.requests.filter { $0.head.contains("Range: bytes=0-1") }
-        XCTAssertEqual(probes.count, 1)
+        XCTAssertEqual(server.requests.count, 2, "neither the first open nor the reopen sends a probe")
 
         let bytesBefore = spy.bytes
         waitUntil(timeout: 2) { spy.bytes > bytesBefore }
@@ -254,6 +255,47 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
 
         XCTAssertEqual(spy.endOfFileCount, 1)
         XCTAssertEqual(streamingRequests(server).count, 1 + source.maxRapidReconnects)
+    }
+
+    /// The first audio of a live stream comes from the first request, so a station
+    /// change pays for one connection, not two.
+    func testLiveStreamStartsWithASingleRequest() throws {
+        let server = try LocalLiveStreamServer(drop: .clean) { _ in nil }
+        self.server = server
+        server.start()
+
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy)
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 5) { spy.bytes > 8 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 8 * 4096)
+        XCTAssertEqual(server.requests.count, 1)
+        XCTAssertEqual(streamingRequests(server).count, 1)
+        XCTAssertTrue(spy.errors.isEmpty)
+    }
+
+    /// MP4 still finds out whether the server can seek before it is parsed, and
+    /// none of the first, unprepared response reaches the parser.
+    func testMp4StillChecksForSeekingBeforeParsing() throws {
+        let server = try LocalLiveStreamServer(drop: .clean, contentLength: 1 << 20,
+                                               contentType: "audio/mp4") { _ in nil }
+        self.server = server
+        server.start()
+
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy)
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 5) { server.requests.count >= 2 }
+
+        XCTAssertGreaterThanOrEqual(server.requests.count, 2)
+        XCTAssertFalse(server.requests[0].head.contains("Range:"))
+        XCTAssertTrue(server.requests[1].head.contains("Range: bytes=0-1"))
+        XCTAssertEqual(spy.bytes, 0)
     }
 
     /// A finite file (known length) still ends normally.

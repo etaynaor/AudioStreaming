@@ -74,6 +74,10 @@ public class RemoteAudioSource: AudioStreamSource {
     /// How many short-lived connections in a row may still be reconnected.
     var maxRapidReconnects = 3
 
+    /// Set while the first open waits to learn what the server sends. MP4 needs
+    /// its own handling; everything else keeps playing from that same request.
+    private var awaitingContentType = false
+
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
          icycastHeadersProcessor: IcycastHeadersProcessor,
@@ -208,15 +212,14 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func performOpen(seek seekOffset: Int) {
         if seekOffset == 0 {
-            initialRequest { [weak self] in
-                guard let self else { return }
-                if self.parsedHeaderOutput?.isMp4 == true {
-                    self.handleMp4Files()
-                } else {
-                    self.doPerfomOpen(seek: 0)
-                }
-            }
+            // Ask for the stream itself straight away. A separate request just to
+            // read the headers costs a live station a second DNS lookup, TCP and
+            // TLS setup before the first audio, because closing it drops the
+            // connection.
+            awaitingContentType = true
+            doPerfomOpen(seek: 0)
         } else {
+            awaitingContentType = false
             if mp4Restructure.dataOptimized {
                 let adjustedOffset = mp4Restructure.seekAdjusted(offset: seekOffset)
                 doPerfomOpen(seek: adjustedOffset)
@@ -255,6 +258,15 @@ public class RemoteAudioSource: AudioStreamSource {
         }.resume()
     }
 
+    /// Drops the plain request and opens the MP4 the way it needs: find out
+    /// whether the server can seek, then look for the `moov` atom.
+    private func openMp4() {
+        close()
+        initialRequest { [weak self] in
+            self?.handleMp4Files()
+        }
+    }
+
     private func handleMp4Files() {
         mp4Restructure.optimizeIfNeeded { [weak self] result in
             guard let self else { return }
@@ -281,6 +293,13 @@ public class RemoteAudioSource: AudioStreamSource {
         switch event {
         case let .response(urlResponse):
             parseResponseHeader(response: urlResponse)
+            if awaitingContentType {
+                awaitingContentType = false
+                if pendingHTTPError == nil, parsedHeaderOutput?.isMp4 == true {
+                    openMp4()
+                    return
+                }
+            }
             streamOperationQueue.isSuspended = false
         case let .stream(.success(response)):
             handleSuccessfulStreamEvent(response: response)
@@ -395,8 +414,7 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Opens a fresh connection for the same source.
     ///
     /// When the response headers are already known for a plain (non-MP4)
-    /// stream from the start, the extra probe request that a first open makes
-    /// is skipped: it would add a full connection setup before audio flows again.
+    /// stream from the start, it reopens without looking for MP4 again.
     private func reconnect() {
         let offset = supportsSeek ? position : 0
         guard offset == 0, let header = parsedHeaderOutput, !header.isMp4 else {
