@@ -39,6 +39,9 @@ final class NetworkDataStream {
     /// and only touched on `underlyingQueue`.
     private var heldEvents: [ResponseEvent]?
 
+    /// Set before `resume()`, then only touched on `underlyingQueue`.
+    var onFirstData: (@Sendable () -> Void)?
+
     /// The serial queue for all internal async actions.
     private let underlyingQueue: DispatchQueue
     private let id: UUID
@@ -132,7 +135,10 @@ final class NetworkDataStream {
 
     func didReceive(data: Data, response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
-            self?.deliver(.stream(.success(Response(response: response, data: data))))
+            guard let self else { return }
+            self.onFirstData?()
+            self.onFirstData = nil
+            self.deliver(.stream(.success(Response(response: response, data: data))))
         }
     }
 

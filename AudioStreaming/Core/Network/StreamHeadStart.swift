@@ -18,15 +18,18 @@ public final class StreamHeadStart: @unchecked Sendable {
     private let lock = NSLock()
     private var stream: NetworkDataStream?
 
-    public convenience init(url: URL) {
-        self.init(url: url, client: NetworkingClient())
+    /// - Parameter onFirstData: Called once, on a background queue, when the station
+    ///   sends its first audio bytes, whether or not a player has taken over by then.
+    public convenience init(url: URL, onFirstData: (@Sendable () -> Void)? = nil) {
+        self.init(url: url, client: NetworkingClient(), onFirstData: onFirstData)
     }
 
-    init(url: URL, client: NetworkingClient) {
+    init(url: URL, client: NetworkingClient, onFirstData: (@Sendable () -> Void)? = nil) {
         self.url = url
         self.client = client
         let stream = client.stream(request: RemoteAudioSource.plainRequest(for: url))
         self.stream = stream
+        stream.onFirstData = onFirstData
         stream.holdEvents().resume()
     }
 

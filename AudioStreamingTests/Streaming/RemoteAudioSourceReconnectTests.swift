@@ -333,8 +333,10 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         self.server = server
         server.start()
 
-        let headStart = StreamHeadStart(url: liveURL(port: server.port))
+        let firstData = expectation(description: "first audio is reported once, before anyone takes over")
+        let headStart = StreamHeadStart(url: liveURL(port: server.port), onFirstData: { firstData.fulfill() })
         waitUntil(timeout: 0.5) { false }
+        wait(for: [firstData], timeout: 0)
         XCTAssertEqual(server.requests.count, 1)
 
         let spy = SourceDelegateSpy()
