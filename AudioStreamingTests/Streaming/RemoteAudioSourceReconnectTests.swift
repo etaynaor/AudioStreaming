@@ -16,6 +16,10 @@ private final class LocalLiveStreamServer {
         case clean
         /// The connection is torn down abruptly: the client sees a transport error.
         case abrupt
+        /// Nothing more arrives and nobody says so: a phone walking out of Wi-Fi.
+        case silent
+        /// Delivery pauses for this many seconds and then goes on.
+        case pause(Double)
     }
 
     struct Request {
@@ -114,6 +118,12 @@ private final class LocalLiveStreamServer {
                                 completion: .contentProcessed { _ in connection.cancel() })
             case .abrupt:
                 connection.forceCancel()
+            case .silent:
+                break
+            case let .pause(seconds):
+                queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
+                    self?.sendChunks(on: connection, sent: sent, limit: nil)
+                }
             }
             return
         }
@@ -150,6 +160,24 @@ private final class SourceDelegateSpy: AudioStreamSourceDelegate {
     func metadataReceived(data _: [String: String]) {}
 }
 
+private final class NetStatusStub: NetStatusProvider {
+    var connectionType: NetConnectionType = .wifi(connected: true)
+    var isConnected: Bool { connectionType.isConnected }
+    private var change: ((NetConnectionType) -> Void)?
+
+    func start(connectionChange: @escaping (NetConnectionType) -> Void) {
+        change = connectionChange
+        connectionChange(connectionType)
+    }
+
+    func stop() {}
+
+    func move(to type: NetConnectionType) {
+        connectionType = type
+        change?(type)
+    }
+}
+
 final class RemoteAudioSourceReconnectTests: XCTestCase {
     private var server: LocalLiveStreamServer?
     private var source: RemoteAudioSource?
@@ -171,6 +199,23 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         source.delegate = delegate
         // Treat a connection as healthy after a fraction of a second so the test stays fast.
         source.healthyConnectionSeconds = 0.2
+        return source
+    }
+
+    private func makeSource(port: UInt16, delegate: SourceDelegateSpy, network: NetStatusStub) -> RemoteAudioSource {
+        let source = RemoteAudioSource(
+            networking: NetworkingClient(),
+            metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+            icycastHeadersProcessor: IcycastHeadersProcessor(),
+            netStatusProvider: network,
+            retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil),
+            url: URL(string: "http://127.0.0.1:\(port)/live")!,
+            httpMethod: nil,
+            httpBody: nil,
+            underlyingQueue: DispatchQueue(label: "test.remote.source"),
+            httpHeaders: [:]
+        )
+        source.delegate = delegate
         return source
     }
 
@@ -314,5 +359,143 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
 
         XCTAssertEqual(spy.endOfFileCount, 1)
         XCTAssertEqual(streamingRequests(server).count, 1)
+    }
+
+    /// A connection that goes quiet without an error is replaced within a few
+    /// seconds instead of after the sixty second request timeout.
+    func testSilentLiveStreamIsTakenOverByASecondConnection() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+        var replaced = 0
+        source.onConnectionReplaced = { replaced += 1 }
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 5) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096, "audio keeps coming from the second connection")
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(replaced, 1)
+        XCTAssertEqual(spy.endOfFileCount, 0)
+        XCTAssertTrue(spy.errors.isEmpty)
+    }
+
+    /// Leaving Wi-Fi opens the second connection at once, without waiting to
+    /// notice the silence.
+    func testLeavingWifiReplacesTheConnectionWithoutWaitingForAStall() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let network = NetStatusStub()
+        let source = makeSource(port: server.port, delegate: spy, network: network)
+        source.liveConnectionPolicy.minimumStallSeconds = 60
+        self.source = source
+        source.seek(at: 0)
+        waitUntil(timeout: 5) { spy.bytes >= 20 * 4096 }
+
+        let leftAt = DispatchTime.now()
+        network.move(to: .cellular(connected: true))
+        waitUntil(timeout: 5) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096)
+        let requests = server.requests
+        XCTAssertEqual(requests.count, 2)
+        let delay = Double(requests[1].receivedAt.uptimeNanoseconds - leftAt.uptimeNanoseconds) / 1e9
+        XCTAssertLessThan(delay, 0.5)
+    }
+
+    /// When the old connection survives the change it keeps playing, and nothing
+    /// from the second connection is heard.
+    func testSurvivingConnectionIsKeptAfterAPathChange() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { _ in nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let network = NetStatusStub()
+        let source = makeSource(port: server.port, delegate: spy, network: network)
+        source.liveConnectionPolicy.pathChangeTrialSeconds = 1
+        var replaced = 0
+        source.onConnectionReplaced = { replaced += 1 }
+        self.source = source
+        source.seek(at: 0)
+        waitUntil(timeout: 5) { spy.bytes > 10 * 4096 }
+
+        network.move(to: .cellular(connected: true))
+        waitUntil(timeout: 3) { false }
+
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(replaced, 0)
+    }
+
+    /// Joining Wi-Fi leaves the mobile connection working, so nothing is reopened.
+    func testJoiningWifiOpensNothing() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { _ in nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let network = NetStatusStub()
+        network.connectionType = .cellular(connected: true)
+        let source = makeSource(port: server.port, delegate: spy, network: network)
+        self.source = source
+        source.seek(at: 0)
+        waitUntil(timeout: 5) { spy.bytes > 10 * 4096 }
+
+        network.move(to: .wifi(connected: true))
+        waitUntil(timeout: 1) { false }
+
+        XCTAssertEqual(server.requests.count, 1)
+    }
+
+    /// Closing while the second connection is open leaves nothing running.
+    func testClosingDropsTheSecondConnection() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+        source.liveConnectionPolicy.takeoverSilenceSeconds = 60
+        self.source = source
+        source.seek(at: 0)
+        waitUntil(timeout: 5) { server.requests.count == 2 }
+        XCTAssertEqual(server.requests.count, 2)
+
+        source.close()
+        let bytes = spy.bytes
+        waitUntil(timeout: 3) { false }
+
+        XCTAssertEqual(spy.bytes, bytes)
+        XCTAssertEqual(server.requests.count, 2)
+    }
+
+    /// A station that pauses regularly is not given a second connection each time.
+    func testRegularPausesRaiseTheStallLimit() {
+        var gaps = DeliveryGaps()
+        let policy = LiveConnectionPolicy()
+        gaps.record(8)
+        XCTAssertEqual(policy.stallSeconds(typicalGap: gaps.typical), policy.minimumStallSeconds,
+                       "one hiccup is not a habit")
+        gaps.record(5)
+        gaps.record(5)
+        XCTAssertEqual(policy.stallSeconds(typicalGap: gaps.typical), 7.5)
+    }
+
+    /// A short pause resumes on the same connection.
+    func testShortPauseKeepsTheConnection() throws {
+        let server = try LocalLiveStreamServer(drop: .pause(1.2)) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 5) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096)
+        XCTAssertEqual(server.requests.count, 1)
     }
 }

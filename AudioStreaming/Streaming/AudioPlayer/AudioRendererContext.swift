@@ -27,12 +27,17 @@ final class AudioRendererContext {
     let waitingForDataAfterSeekFrameCount = Atomic<Int32>(0)
 
     private let configuration: AudioPlayerConfiguration
+    private let sampleRate: Double
+    /// Until this uptime, a rebuffer counts as a restart on a new connection.
+    private let quickResumeUntil = Atomic<UInt64>(0)
+    private static let quickResumeNanoseconds: UInt64 = 15_000_000_000
 
     init(configuration: AudioPlayerConfiguration, outputAudioFormat: AVAudioFormat) {
         self.configuration = configuration
 
         let canonicalStream = outputAudioFormat.basicStreamDescription
 
+        sampleRate = Double(canonicalStream.mSampleRate)
         framesRequiredToStartPlaying = Double(canonicalStream.mSampleRate) * Double(configuration.secondsRequiredToStartPlaying)
         framesRequiredAfterRebuffering = Double(canonicalStream.mSampleRate) * Double(configuration.secondsRequiredToStartPlayingAfterBufferUnderrun)
         framesRequiredForDataAfterSeekPlaying = Double(canonicalStream.mSampleRate) * Double(configuration.gracePeriodAfterSeekInSeconds)
@@ -51,6 +56,25 @@ final class AudioRendererContext {
     func fillSilenceAudioBuffer() {
         let count = Int(bufferContext.totalFrameCount * bufferContext.sizeInBytes)
         memset(audioBuffer.mData, 0, count)
+    }
+
+    var bufferedSeconds: Double {
+        lock.lock(); defer { lock.unlock() }
+        return Double(bufferContext.frameUsedCount) / sampleRate
+    }
+
+    /// A new connection took over from one that was lost.
+    func noteConnectionReplaced() {
+        quickResumeUntil.write { $0 = DispatchTime.now().uptimeNanoseconds + Self.quickResumeNanoseconds }
+    }
+
+    /// Audio needed to resume after running dry. A station that ran dry on a
+    /// working connection needs a reserve. When the connection itself was
+    /// replaced, the new one resumes with what a fresh start needs.
+    var framesRequiredToResume: Double {
+        DispatchTime.now().uptimeNanoseconds < quickResumeUntil.value
+            ? min(framesRequiredToStartPlaying, framesRequiredAfterRebuffering)
+            : framesRequiredAfterRebuffering
     }
 
     /// Deallocates buffer resources

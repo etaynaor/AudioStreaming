@@ -90,7 +90,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                     waitForBuffer = true
                 }
             } else if state == .rebuffering {
-                var requiredFramesToStart = rendererContext.framesRequiredAfterRebuffering
+                var requiredFramesToStart = rendererContext.framesRequiredToResume
                 if framesState.lastFrameQueued >= 0 {
                     requiredFramesToStart = min(requiredFramesToStart, Double(framesState.lastFrameQueued - framesState.queued))
                 }

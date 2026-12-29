@@ -205,7 +205,9 @@ open class AudioPlayer {
         entryProvider = AudioEntryProvider(
             networkingClient: NetworkingClient(),
             underlyingQueue: sourceQueue,
-            outputAudioFormat: outputAudioFormat
+            outputAudioFormat: outputAudioFormat,
+            bufferedSeconds: { [rendererContext] in rendererContext.bufferedSeconds },
+            onConnectionReplaced: { [rendererContext] in rendererContext.noteConnectionReplaced() }
         )
 
         let decodedAudioFilterProcessor = DecodedAudioFilterProcessor()

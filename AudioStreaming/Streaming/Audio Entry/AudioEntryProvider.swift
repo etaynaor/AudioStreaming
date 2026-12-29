@@ -15,11 +15,17 @@ final class AudioEntryProvider: AudioEntryProviding {
     private let networkingClient: NetworkingClient
     private let underlyingQueue: DispatchQueue
     private let outputAudioFormat: AVAudioFormat
+    private let bufferedSeconds: (() -> Double)?
+    private let onConnectionReplaced: (() -> Void)?
 
     init(networkingClient: NetworkingClient,
          underlyingQueue: DispatchQueue,
-         outputAudioFormat: AVAudioFormat)
+         outputAudioFormat: AVAudioFormat,
+         bufferedSeconds: (() -> Double)? = nil,
+         onConnectionReplaced: (() -> Void)? = nil)
     {
+        self.bufferedSeconds = bufferedSeconds
+        self.onConnectionReplaced = onConnectionReplaced
         self.networkingClient = networkingClient
         self.underlyingQueue = underlyingQueue
         self.outputAudioFormat = outputAudioFormat
@@ -44,12 +50,15 @@ final class AudioEntryProvider: AudioEntryProviding {
     }
     
     func provideAudioSource(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioStreamSource {
-        RemoteAudioSource(networking: networkingClient,
-                          url: url,
-                          httpMethod: httpMethod,
-                          httpBody: httpBody,
-                          underlyingQueue: underlyingQueue,
-                          httpHeaders: headers)
+        let source = RemoteAudioSource(networking: networkingClient,
+                                       url: url,
+                                       httpMethod: httpMethod,
+                                       httpBody: httpBody,
+                                       underlyingQueue: underlyingQueue,
+                                       httpHeaders: headers)
+        source.bufferedSeconds = bufferedSeconds
+        source.onConnectionReplaced = onConnectionReplaced
+        return source
     }
 
     func provideFileAudioSource(url: URL) -> CoreAudioStreamSource {

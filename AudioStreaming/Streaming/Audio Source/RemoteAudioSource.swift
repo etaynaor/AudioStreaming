@@ -28,7 +28,10 @@ public class RemoteAudioSource: AudioStreamSource {
     private let httpMethod: String?
     private let httpBody: Data?
     private let networkingClient: NetworkingClient
+    /// The connection whose audio is being decoded.
     private var streamRequest: NetworkDataStream?
+    /// The client `streamRequest` belongs to.
+    private var streamClient: NetworkingClient
 
     private var additionalRequestHeaders: [String: String]
 
@@ -78,6 +81,31 @@ public class RemoteAudioSource: AudioStreamSource {
     /// its own handling; everything else keeps playing from that same request.
     private var awaitingContentType = false
 
+    // MARK: Standby connection state, guarded by `connectionLock`
+
+    /// Guards which connection feeds the decoder. Never held while waiting for
+    /// another queue.
+    private let connectionLock = NSRecursiveLock()
+    private var isOpen = false
+    private var isSuspended = false
+    /// Audio has arrived at some point. The first open is never raced.
+    private var hasDeliveredAudio = false
+    private var lastDataAt = DispatchTime.now()
+    private var gaps = DeliveryGaps()
+    private var standby: StandbyConnection?
+    /// Standby attempts in a row that did not take over, for backoff.
+    private var standbyAttempts = 0
+    private var nextStandbyAllowedAt = DispatchTime.now()
+    private var monitorTimer: DispatchSourceTimer?
+    private var lastConnection: NetConnectionType?
+    private var lostConnectivity = false
+
+    var liveConnectionPolicy = LiveConnectionPolicy()
+    /// Seconds of decoded audio left to play. `nil` when nobody can tell.
+    var bufferedSeconds: (() -> Double)?
+    /// Called when a replacement connection delivers its first audio.
+    var onConnectionReplaced: (() -> Void)?
+
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
          icycastHeadersProcessor: IcycastHeadersProcessor,
@@ -90,6 +118,7 @@ public class RemoteAudioSource: AudioStreamSource {
          httpHeaders: [String: String])
     {
         networkingClient = networking
+        streamClient = networking
         metadataStreamProcessor = metadataStreamSource
         self.url = url
         self.httpMethod = httpMethod
@@ -158,13 +187,22 @@ public class RemoteAudioSource: AudioStreamSource {
                   httpHeaders: [:])
     }
 
+    deinit {
+        monitorTimer?.cancel()
+        standby?.cancel()
+    }
+
     public func close() {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        isOpen = false
+        stopMonitoring()
+        discardStandby()
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
         if let streamTask = streamRequest {
             streamTask.cancel()
-            networkingClient.remove(task: streamTask)
+            streamClient.remove(task: streamTask)
         }
         streamRequest = nil
     }
@@ -189,10 +227,18 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func suspend() {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        isSuspended = true
+        stopMonitoring()
+        discardStandby()
         streamOperationQueue.isSuspended = true
     }
 
     public func resume() {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        isSuspended = false
+        lastDataAt = .now()
+        startMonitoringIfNeeded()
         streamOperationQueue.isSuspended = false
     }
 
@@ -201,6 +247,9 @@ public class RemoteAudioSource: AudioStreamSource {
     private func startNetworkService() {
         netStatusService.start { [weak self] connection in
             guard let self = self else { return }
+            self.networkingClient.networkQueue.async { [weak self] in
+                self?.networkPathChanged(to: connection)
+            }
             guard connection.isConnected else { return }
             self.underlyingQueue.async { [weak self] in
                 guard let self = self, self.waitingForNetwork else { return }
@@ -230,17 +279,32 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private func doPerfomOpen(seek seekOffset: Int) {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         receivedDataOnCurrentConnection = false
         currentConnectionOpenedAt = .now()
-        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-        streamRequest = networkingClient.stream(request: urlRequest)
-            .responseStream { [weak self] event in
-                guard let self = self else { return }
-                self.handleResponse(event: event)
-            }
-            .resume()
-
+        lastDataAt = .now()
+        isOpen = true
         metadataStreamProcessor.delegate = self
+        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
+        let stream = networkingClient.stream(request: urlRequest)
+        streamClient = networkingClient
+        streamRequest = stream
+        listen(to: stream)
+        startMonitoringIfNeeded()
+    }
+
+    /// Starts `stream` and routes its events by the role it has when they arrive,
+    /// so a standby connection can become the playing one without reopening.
+    private func listen(to stream: NetworkDataStream) {
+        stream.responseStream { [weak self, weak stream] event in
+            guard let self, let stream else { return }
+            self.connectionLock.lock(); defer { self.connectionLock.unlock() }
+            if stream === self.streamRequest {
+                self.handleResponse(event: event)
+            } else if stream === self.standby?.stream {
+                self.handleStandby(event: event)
+            }
+        }.resume()
     }
 
     private func initialRequest(completion: @escaping () -> Void) {
@@ -311,6 +375,8 @@ public class RemoteAudioSource: AudioStreamSource {
             } else if let pendingHTTPError {
                 self.pendingHTTPError = nil
                 delegate?.errorOccurred(source: self, error: NetworkError.serverError(pendingHTTPError))
+            } else if isLiveStream, promoteStandby() {
+                return
             } else if isLiveStream, canReconnectAfterConnectionEnded() {
                 // A live stream has no end: the server or a middlebox closed the
                 // connection (for example during a Wi-Fi to cellular handover).
@@ -342,7 +408,7 @@ public class RemoteAudioSource: AudioStreamSource {
             return
         }
         if !audioData.isEmpty {
-            receivedDataOnCurrentConnection = true
+            noteAudioArrived()
         }
         addStreamOperation { [weak self] in
             guard let self = self else { return }
@@ -366,6 +432,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private func handleFailedStreamEvent(error _: Error) {
+        if promoteStandby() { return }
         if !netStatusService.isConnected {
             waitingForNetwork = true
             return
@@ -550,9 +617,206 @@ public class RemoteAudioSource: AudioStreamSource {
         retrierTimeout.retry { [weak self] in
             guard let self = self else { return }
             self.underlyingQueue.async { [weak self] in
-                self?.reconnect()
+                guard let self, !self.promoteStandby() else { return }
+                self.reconnect()
             }
         }
+    }
+
+    // MARK: - Standby connection
+
+    // A phone that leaves Wi-Fi often gets no error: the old connection just goes
+    // quiet, and would only time out after a minute. When a live stream goes quiet,
+    // or the network path changes, a second connection is opened while the decoded
+    // audio keeps playing. It takes over only if the first one doesn't come back.
+
+    private func startMonitoringIfNeeded() {
+        guard monitorTimer == nil, isOpen, !isSuspended, hasDeliveredAudio else { return }
+        let interval = liveConnectionPolicy.checkInterval
+        let timer = DispatchSource.makeTimerSource(queue: networkingClient.networkQueue)
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in self?.checkLiveConnection() }
+        monitorTimer = timer
+        timer.resume()
+    }
+
+    private func stopMonitoring() {
+        monitorTimer?.cancel()
+        monitorTimer = nil
+    }
+
+    private var canUseStandby: Bool {
+        isOpen && !isSuspended && hasDeliveredAudio && !waitingForNetwork && isLiveStream
+    }
+
+    private func noteAudioArrived() {
+        let isReplacement = hasDeliveredAudio && !receivedDataOnCurrentConnection
+        if receivedDataOnCurrentConnection {
+            gaps.record(lastDataAt.secondsUntilNow)
+        }
+        receivedDataOnCurrentConnection = true
+        hasDeliveredAudio = true
+        lastDataAt = .now()
+        if standby?.reason == .stalled {
+            // It was only a pause in delivery.
+            discardStandby()
+        }
+        if isReplacement { onConnectionReplaced?() }
+        startMonitoringIfNeeded()
+    }
+
+    private func networkPathChanged(to connection: NetConnectionType) {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard connection.isConnected else {
+            lostConnectivity = true
+            return
+        }
+        let previous = lastConnection
+        let wasLost = lostConnectivity
+        lastConnection = connection
+        lostConnectivity = false
+        // Joining Wi-Fi leaves the mobile connection working, so nothing to replace.
+        var joinedWifi = false
+        if case .wifi = connection { joinedWifi = true }
+        guard wasLost || (previous != nil && previous != connection && !joinedWifi) else { return }
+        standbyAttempts = 0
+        discardStandby()
+        openStandby(reason: .pathChanged)
+    }
+
+    private func checkLiveConnection() {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard canUseStandby else { return }
+        let policy = liveConnectionPolicy
+        let silence = lastDataAt.secondsUntilNow
+
+        if let standby {
+            let age = standby.openedAt.secondsUntilNow
+            if standby.hasAudio {
+                if shouldAdoptStandby(silence: silence) {
+                    promoteStandby()
+                } else if standby.heldBytes > policy.maxHeldBytes
+                    || (age > policy.pathChangeTrialSeconds && silence < policy.takeoverSilenceSeconds)
+                {
+                    // The old connection survived the path change.
+                    standbyAttempts = 0
+                    discardStandby()
+                }
+            } else if age > policy.connectTimeout(attempt: standbyAttempts) {
+                let reason = standby.reason
+                discardStandby()
+                openStandby(reason: reason)
+            }
+            return
+        }
+
+        let limit = receivedDataOnCurrentConnection
+            ? policy.stallSeconds(typicalGap: gaps.typical)
+            : policy.connectTimeout(attempt: 0)
+        if silence > limit, DispatchTime.now() >= nextStandbyAllowedAt {
+            openStandby(reason: .stalled)
+        }
+    }
+
+    private func shouldAdoptStandby(silence: Double) -> Bool {
+        guard let standby, standby.hasAudio else { return false }
+        guard receivedDataOnCurrentConnection else { return true }
+        let policy = liveConnectionPolicy
+        if silence >= max(policy.takeoverSilenceSeconds, gaps.typical * policy.gapMargin) { return true }
+        guard let buffered = bufferedSeconds?(), buffered < policy.lowBufferSeconds else { return false }
+        return standby.reason == .pathChanged || silence >= policy.takeoverSilenceSeconds
+    }
+
+    private func openStandby(reason: StandbyConnection.Reason) {
+        guard canUseStandby, standby == nil, netStatusService.isConnected else { return }
+        standbyAttempts += 1
+        // A separate session: HTTP/2 would otherwise send this request down the
+        // very connection that went quiet.
+        let client = NetworkingClient(configuration: networkingClient.session.configuration,
+                                      networkQueue: networkingClient.networkQueue)
+        let stream = client.stream(request: buildUrlRequest(with: url, seekIfNeeded: 0))
+        standby = StandbyConnection(client: client, stream: stream, reason: reason)
+        listen(to: stream)
+    }
+
+    private func discardStandby() {
+        guard let standby else { return }
+        self.standby = nil
+        standby.cancel()
+        nextStandbyAllowedAt = .now() + liveConnectionPolicy.retryDelay(attempt: standbyAttempts)
+    }
+
+    private func handleStandby(event: NetworkDataStream.ResponseEvent) {
+        guard let standby else { return }
+        switch event {
+        case let .response(response):
+            guard let response, response.statusCode < 300, matchesCurrentFormat(response) else {
+                discardStandby()
+                return
+            }
+            standby.response = response
+        case let .stream(.success(chunk)):
+            guard let data = chunk.data, !data.isEmpty else { return }
+            standby.hold(data)
+            if shouldAdoptStandby(silence: lastDataAt.secondsUntilNow) { promoteStandby() }
+        case .stream(.failure), .complete:
+            discardStandby()
+        }
+    }
+
+    private func matchesCurrentFormat(_ response: HTTPURLResponse) -> Bool {
+        guard let current = parsedHeaderOutput,
+              let new = HTTPHeaderParser().parse(input: response) else { return true }
+        return current.typeId == new.typeId
+    }
+
+    /// Makes the standby connection the playing one. Whatever it already received
+    /// is decoded first. Returns false when there is no standby.
+    @discardableResult
+    private func promoteStandby() -> Bool {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard isOpen, let standby else { return false }
+        self.standby = nil
+        standbyAttempts = 0
+        nextStandbyAllowedAt = .now()
+        retrierTimeout.cancel()
+        if let old = streamRequest {
+            old.cancel()
+            streamClient.remove(task: old)
+        }
+        streamRequest = standby.stream
+        streamClient = standby.client
+        currentConnectionOpenedAt = standby.openedAt
+        lastDataAt = .now()
+        receivedDataOnCurrentConnection = false
+        rapidReconnectCount = 0
+        pendingHTTPError = nil
+
+        streamOperationQueue.cancelAllOperations()
+        streamOperationQueue.isSuspended = false
+        let response = standby.response
+        // On the decoding queue, so the old connection's last bytes are done with
+        // before the metadata position starts over.
+        addStreamOperation { [weak self] in
+            guard let self else { return }
+            self.relativePosition = 0
+            self.seekOffset = 0
+            self.metadataStreamProcessor.reset()
+            self.icycastHeadersProcessor.reset()
+            self.shouldTryParsingIcycastHeaders = false
+            guard let response else { return }
+            if let header = HTTPHeaderParser().parse(input: response) {
+                if let step = header.metadataStep {
+                    self.metadataStreamProcessor.metadataAvailable(step: step)
+                }
+            } else {
+                self.shouldTryParsingIcycastHeaders = true
+            }
+        }
+        for data in standby.held {
+            handleSuccessfulStreamEvent(response: .init(response: response, data: data))
+        }
+        return true
     }
 
     // MARK: - Network Stream Operation Queue
