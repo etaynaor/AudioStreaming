@@ -5,13 +5,17 @@ import Foundation
 struct LiveConnectionPolicy {
     var checkInterval = 0.5
     /// Quiet time before a second connection is opened.
-    var minimumStallSeconds = 1.5
+    var minimumStallSeconds = 1.0
     /// Room above the pauses a station normally makes between deliveries.
     var gapMargin = 1.5
-    /// Quiet time before the second connection may take over.
+    /// Quiet time after which the old connection is considered gone.
     var takeoverSilenceSeconds = 1.0
-    /// With less decoded audio than this left, take over without waiting longer.
-    var lowBufferSeconds = 1.0
+    /// The second connection takes over when less decoded audio than this is left.
+    var lowBufferSeconds = 1.5
+    /// With more decoded audio than this left, a quiet connection can wait.
+    var comfortableBufferSeconds = 5.0
+    /// After this long without a second connection, earlier attempts are forgotten.
+    var calmSeconds = 60.0
     /// How long the old connection gets to prove it survived a path change.
     var pathChangeTrialSeconds = 5.0
     var maxHeldBytes = 4 * 1024 * 1024
@@ -21,8 +25,9 @@ struct LiveConnectionPolicy {
     }
 
     /// Later attempts wait longer, so a slow network still gets through.
-    func connectTimeout(attempt: Int) -> Double {
-        min(2.5 + 1.5 * Double(max(0, attempt - 1)), 10)
+    /// A station that was slow to answer before gets the time it needs.
+    func connectTimeout(attempt: Int, slowestConnect: Double) -> Double {
+        max(min(2.5 + 1.5 * Double(max(0, attempt - 1)), 10), min(slowestConnect * 1.5, 30))
     }
 
     /// Limits the extra connections a station or network with trouble can cause.

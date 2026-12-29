@@ -485,7 +485,7 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
 
     /// A short pause resumes on the same connection.
     func testShortPauseKeepsTheConnection() throws {
-        let server = try LocalLiveStreamServer(drop: .pause(1.2)) { index in index == 0 ? 20 : nil }
+        let server = try LocalLiveStreamServer(drop: .pause(0.8)) { index in index == 0 ? 20 : nil }
         self.server = server
         server.start()
         let spy = SourceDelegateSpy()
@@ -497,5 +497,53 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
 
         XCTAssertGreaterThan(spy.bytes, 40 * 4096)
         XCTAssertEqual(server.requests.count, 1)
+    }
+
+    /// A station that delivers in bursts keeps its connection while there is
+    /// audio left to play, even when a second connection is ready.
+    func testBurstyStationKeepsItsConnectionWhileAudioIsLeft() throws {
+        let server = try LocalLiveStreamServer(drop: .pause(2.5)) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+        source.bufferedSeconds = { 4 }
+        var replaced = 0
+        source.onConnectionReplaced = { replaced += 1 }
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 6) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096)
+        XCTAssertLessThanOrEqual(server.requests.count, 2)
+        XCTAssertEqual(replaced, 0)
+    }
+
+    /// With plenty of audio left, a pause doesn't cost a connection at all.
+    func testNoSecondConnectionWhilePlentyOfAudioIsLeft() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+        let buffered = Atomic<Double>(20)
+        source.bufferedSeconds = { buffered.value }
+        self.source = source
+        source.seek(at: 0)
+        waitUntil(timeout: 3) { false }
+        XCTAssertEqual(server.requests.count, 1)
+
+        buffered.write { $0 = 1 }
+        waitUntil(timeout: 4) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096, "it still takes over before the audio runs out")
+        XCTAssertEqual(server.requests.count, 2)
+    }
+
+    func testSlowStationsGetLongerToConnect() {
+        let policy = LiveConnectionPolicy()
+        XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 0.5), 2.5)
+        XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 8), 12)
     }
 }

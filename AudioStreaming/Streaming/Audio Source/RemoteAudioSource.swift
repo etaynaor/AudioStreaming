@@ -96,6 +96,9 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Standby attempts in a row that did not take over, for backoff.
     private var standbyAttempts = 0
     private var nextStandbyAllowedAt = DispatchTime.now()
+    private var lastStandbyOpenedAt = DispatchTime.now()
+    /// The longest this station has taken from opening to first audio.
+    private var slowestConnect = 0.0
     private var monitorTimer: DispatchSourceTimer?
     private var lastConnection: NetConnectionType?
     private var lostConnectivity = false
@@ -653,6 +656,11 @@ public class RemoteAudioSource: AudioStreamSource {
         let isReplacement = hasDeliveredAudio && !receivedDataOnCurrentConnection
         if receivedDataOnCurrentConnection {
             gaps.record(lastDataAt.secondsUntilNow)
+        } else if let openedAt = currentConnectionOpenedAt {
+            slowestConnect = max(slowestConnect, openedAt.secondsUntilNow)
+        }
+        if standby == nil, standbyAttempts > 0, lastStandbyOpenedAt.secondsUntilNow > liveConnectionPolicy.calmSeconds {
+            standbyAttempts = 0
         }
         receivedDataOnCurrentConnection = true
         hasDeliveredAudio = true
@@ -702,7 +710,7 @@ public class RemoteAudioSource: AudioStreamSource {
                     standbyAttempts = 0
                     discardStandby()
                 }
-            } else if age > policy.connectTimeout(attempt: standbyAttempts) {
+            } else if age > policy.connectTimeout(attempt: standbyAttempts, slowestConnect: slowestConnect) {
                 let reason = standby.reason
                 discardStandby()
                 openStandby(reason: reason)
@@ -710,26 +718,34 @@ public class RemoteAudioSource: AudioStreamSource {
             return
         }
 
-        let limit = receivedDataOnCurrentConnection
-            ? policy.stallSeconds(typicalGap: gaps.typical)
-            : policy.connectTimeout(attempt: 0)
-        if silence > limit, DispatchTime.now() >= nextStandbyAllowedAt {
-            openStandby(reason: .stalled)
+        guard DispatchTime.now() >= nextStandbyAllowedAt else { return }
+        let buffered = bufferedSeconds?() ?? 0
+        let isDue: Bool
+        if !receivedDataOnCurrentConnection {
+            isDue = silence > policy.connectTimeout(attempt: 0, slowestConnect: slowestConnect)
+        } else if bufferedSeconds != nil, buffered < policy.lowBufferSeconds {
+            // About to run dry: a pause that is normal for the station no longer counts.
+            isDue = silence > policy.minimumStallSeconds
+        } else {
+            isDue = silence > policy.stallSeconds(typicalGap: gaps.typical) && buffered < policy.comfortableBufferSeconds
         }
+        if isDue { openStandby(reason: .stalled) }
     }
 
     private func shouldAdoptStandby(silence: Double) -> Bool {
         guard let standby, standby.hasAudio else { return false }
         guard receivedDataOnCurrentConnection else { return true }
+        // Taking over earlier would gain nothing: the decoded audio is still
+        // playing, and a station that delivers in bursts is about to go on.
         let policy = liveConnectionPolicy
-        if silence >= max(policy.takeoverSilenceSeconds, gaps.typical * policy.gapMargin) { return true }
-        guard let buffered = bufferedSeconds?(), buffered < policy.lowBufferSeconds else { return false }
-        return standby.reason == .pathChanged || silence >= policy.takeoverSilenceSeconds
+        if let bufferedSeconds { return bufferedSeconds() < policy.lowBufferSeconds }
+        return silence >= max(policy.takeoverSilenceSeconds, gaps.typical * policy.gapMargin)
     }
 
     private func openStandby(reason: StandbyConnection.Reason) {
         guard canUseStandby, standby == nil, netStatusService.isConnected else { return }
         standbyAttempts += 1
+        lastStandbyOpenedAt = .now()
         // A separate session: HTTP/2 would otherwise send this request down the
         // very connection that went quiet.
         let client = NetworkingClient(configuration: networkingClient.session.configuration,
