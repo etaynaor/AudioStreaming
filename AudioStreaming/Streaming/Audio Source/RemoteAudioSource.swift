@@ -806,9 +806,7 @@ public class RemoteAudioSource: AudioStreamSource {
             self.shouldTryParsingIcycastHeaders = false
             guard let response else { return }
             if let header = HTTPHeaderParser().parse(input: response) {
-                if let step = header.metadataStep {
-                    self.metadataStreamProcessor.metadataAvailable(step: step)
-                }
+                self.metadataStreamProcessor.metadataAvailable(step: header.metadataStep)
             } else {
                 self.shouldTryParsingIcycastHeaders = true
             }
