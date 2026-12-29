@@ -76,5 +76,12 @@ let result: [String: Any] = [
     "start_s": bench.firstAudio as Any? ?? NSNull(),
     "silence_s": bench.silences.reduce(0) { $0 + $1[1] },
     "silences": bench.silences, "events": bench.events]
+// Quitting with a running player leaves its session behind in coreaudiod.
+bench.watchdog?.invalidate()
+bench.player.delegate = nil
+bench.player.stop()
+RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+bench.player = nil
+RunLoop.main.run(until: Date().addingTimeInterval(0.2))
 print(String(data: try JSONSerialization.data(withJSONObject: result), encoding: .utf8)!)
 exit(0)

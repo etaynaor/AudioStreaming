@@ -76,13 +76,14 @@ class Relay:
                     out += f"{k}: {v}\r\n"
             client.sendall((out + "\r\n").encode("latin1"))
             before = time.time() < self.cut_at
+            if before and self.mode == "reset":
+                # From its own thread: a station that sends in bursts would
+                # otherwise be cut only when its next burst arrives.
+                threading.Timer(self.cut_at - time.time(), self.reset, (client,)).start()
             while not self.stopped:
                 data = r.read1(8192)
                 if before and self.is_cut():
-                    if self.mode == "reset":
-                        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                        client.close()
-                    else:
+                    if self.mode == "dead":
                         while not self.stopped:
                             time.sleep(0.2)
                     return
@@ -95,6 +96,14 @@ class Relay:
             pass
         finally:
             client.close()
+
+    @staticmethod
+    def reset(client):
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        client.close()
 
     def stop(self):
         self.stopped = True
