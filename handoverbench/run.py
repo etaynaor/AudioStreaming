@@ -121,7 +121,7 @@ def main():
     modes = (sys.argv[6] if len(sys.argv) > 6 else "dead,reset,none").split(",")
     data = json.load(open(path))
     data = data if isinstance(data, list) else data["stations"]
-    stations = [{"id": s["id"], "url": s.get("streamURL") or (s.get("streamURLs") or [None])[0]} for s in data]
+    stations = [{"id": s["id"], "url": s["primary_stream_url"]} for s in data]
     with open(out, "a") as f:
         for n in range(rounds):
             for mode in modes:
