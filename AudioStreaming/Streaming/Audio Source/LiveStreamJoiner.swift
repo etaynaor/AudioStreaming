@@ -34,7 +34,7 @@ final class LiveStreamJoiner {
     /// `nil` when it doesn't start inside what was already decoded.
     var onJoin: ((Int?) -> Void)?
 
-    init(keptBytes: Int = 1024 * 1024) {
+    init(keptBytes: Int = 2 * 1024 * 1024) {
         self.keptBytes = keptBytes
     }
 
