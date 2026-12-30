@@ -16,6 +16,8 @@ final class Bench: AudioPlayerDelegate {
     var silentSince: Double?
     var silences: [[Double]] = []
     var events: [String] = []
+    /// Time and repeated bytes dropped for every new connection, -1 when they didn't line up.
+    var joins: [[Double]] = []
     var watchdog: Timer?
     var now: Double { Date().timeIntervalSince(began) }
 
@@ -27,6 +29,11 @@ final class Bench: AudioPlayerDelegate {
             gracePeriodAfterSeekInSeconds: 0.5, secondsRequiredToStartPlayingAfterBufferUnderrun: 5, enableLogs: false))
         player.volume = 0
         player.delegate = self
+        #if JOIN
+        player.onLiveConnectionJoined = { repeated in
+            DispatchQueue.main.async { self.joins.append([self.now, repeated.map(Double.init) ?? -1]) }
+        }
+        #endif
         player.play(url: url)
     }
 
@@ -75,7 +82,7 @@ if let since = bench.silentSince { bench.silences.append([since, bench.now - sin
 let result: [String: Any] = [
     "start_s": bench.firstAudio as Any? ?? NSNull(),
     "silence_s": bench.silences.reduce(0) { $0 + $1[1] },
-    "silences": bench.silences, "events": bench.events]
+    "silences": bench.silences, "joins": bench.joins, "events": bench.events]
 // Quitting with a running player leaves its session behind in coreaudiod.
 bench.watchdog?.invalidate()
 bench.player.delegate = nil
