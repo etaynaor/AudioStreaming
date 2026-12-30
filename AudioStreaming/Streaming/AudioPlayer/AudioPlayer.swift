@@ -258,6 +258,15 @@ open class AudioPlayer {
         play(url: url, headers: [:])
     }
 
+    /// Starts the audio playback for the given URL over a connection that is already open.
+    ///
+    /// - parameter url: A `URL` specifying the audio context to be played.
+    /// - parameter headStart: The connection opened earlier for the same `url`. When it is no
+    ///   longer usable the player opens its own, as `play(url:)` does.
+    public func play(url: URL, headStart: StreamHeadStart) {
+        play(audioEntry: entryProvider.provideAudioEntry(url: url, headStart: headStart))
+    }
+
     /// Starts the audio playback for the given URL
     ///
     /// - parameter url: A `URL` specifying the audio context to be played.

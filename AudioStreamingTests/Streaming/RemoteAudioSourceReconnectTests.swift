@@ -190,11 +190,21 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeSource(port: UInt16, delegate: SourceDelegateSpy) -> RemoteAudioSource {
+    private func liveURL(port: UInt16) -> URL {
+        URL(string: "http://127.0.0.1:\(port)/live")!
+    }
+
+    private func makeSource(
+        port: UInt16, delegate: SourceDelegateSpy, headStart: StreamHeadStart? = nil
+    ) -> RemoteAudioSource {
         let source = RemoteAudioSource(
             networking: NetworkingClient(),
-            url: URL(string: "http://127.0.0.1:\(port)/live")!,
-            underlyingQueue: DispatchQueue(label: "test.remote.source")
+            url: liveURL(port: port),
+            httpMethod: nil,
+            httpBody: nil,
+            underlyingQueue: DispatchQueue(label: "test.remote.source"),
+            httpHeaders: [:],
+            headStart: headStart
         )
         source.delegate = delegate
         // Treat a connection as healthy after a fraction of a second so the test stays fast.
@@ -202,18 +212,21 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         return source
     }
 
-    private func makeSource(port: UInt16, delegate: SourceDelegateSpy, network: NetStatusStub) -> RemoteAudioSource {
+    private func makeSource(
+        port: UInt16, delegate: SourceDelegateSpy, network: NetStatusStub, headStart: StreamHeadStart? = nil
+    ) -> RemoteAudioSource {
         let source = RemoteAudioSource(
             networking: NetworkingClient(),
             metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
             icycastHeadersProcessor: IcycastHeadersProcessor(),
             netStatusProvider: network,
             retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil),
-            url: URL(string: "http://127.0.0.1:\(port)/live")!,
+            url: liveURL(port: port),
             httpMethod: nil,
             httpBody: nil,
             underlyingQueue: DispatchQueue(label: "test.remote.source"),
-            httpHeaders: [:]
+            httpHeaders: [:],
+            headStart: headStart
         )
         source.delegate = delegate
         return source
@@ -545,5 +558,96 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         let policy = LiveConnectionPolicy()
         XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 0.5), 2.5)
         XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 8), 12)
+    }
+
+    /// A connection taken over from a head start gets the same help when it goes quiet.
+    func testSilentHeadStartConnectionIsTakenOver() throws {
+        let server = try LocalLiveStreamServer(drop: .silent) { index in index == 0 ? 20 : nil }
+        self.server = server
+        server.start()
+        let headStart = StreamHeadStart(url: liveURL(port: server.port))
+        waitUntil(timeout: 0.2) { false }
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub(), headStart: headStart)
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 6) { spy.bytes > 40 * 4096 }
+
+        XCTAssertGreaterThan(spy.bytes, 40 * 4096)
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(spy.endOfFileCount, 0)
+        XCTAssertTrue(spy.errors.isEmpty)
+    }
+
+    /// A source that is given a head start plays from that connection, including
+    /// what arrived before the source existed, and opens none of its own.
+    func testHeadStartIsTakenOverWithoutASecondRequest() throws {
+        let server = try LocalLiveStreamServer(drop: .clean) { _ in nil }
+        self.server = server
+        server.start()
+
+        let firstData = expectation(description: "first audio is reported once, before anyone takes over")
+        let headStart = StreamHeadStart(url: liveURL(port: server.port), onFirstData: { firstData.fulfill() })
+        waitUntil(timeout: 0.5) { false }
+        wait(for: [firstData], timeout: 0)
+        XCTAssertEqual(server.requests.count, 1)
+
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, headStart: headStart)
+        self.source = source
+        source.seek(at: 0)
+
+        // The server sends one 4 KB chunk every 20 ms, so this much at once can only be the held audio.
+        waitUntil(timeout: 0.1) { spy.bytes >= 10 * 4096 }
+        XCTAssertGreaterThanOrEqual(spy.bytes, 10 * 4096)
+
+        let bytesBefore = spy.bytes
+        waitUntil(timeout: 2) { spy.bytes > bytesBefore }
+        XCTAssertGreaterThan(spy.bytes, bytesBefore, "audio keeps flowing after the takeover")
+        XCTAssertEqual(server.requests.count, 1)
+        XCTAssertTrue(spy.errors.isEmpty)
+    }
+
+    /// A taken-over connection that drops later is reopened like any other.
+    func testHeadStartConnectionReconnectsAfterADrop() throws {
+        let server = try LocalLiveStreamServer(drop: .clean) { index in index == 0 ? 40 : nil }
+        self.server = server
+        server.start()
+
+        let headStart = StreamHeadStart(url: liveURL(port: server.port))
+        waitUntil(timeout: 0.2) { false }
+        let spy = SourceDelegateSpy()
+        let source = makeSource(port: server.port, delegate: spy, headStart: headStart)
+        self.source = source
+        source.seek(at: 0)
+
+        waitUntil(timeout: 5) { server.requests.count >= 2 && spy.bytes > 60 * 4096 }
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertGreaterThan(spy.bytes, 60 * 4096)
+        XCTAssertEqual(spy.endOfFileCount, 0)
+    }
+
+    /// A cancelled, dead or mismatched head start is never waited for.
+    func testUnusableHeadStartFallsBackToANormalOpen() throws {
+        let server = try LocalLiveStreamServer(drop: .abrupt) { index in index == 0 ? 1 : nil }
+        self.server = server
+        server.start()
+
+        let dead = StreamHeadStart(url: liveURL(port: server.port))
+        waitUntil(timeout: 0.5) { false }
+        let cancelled = StreamHeadStart(url: liveURL(port: server.port))
+        cancelled.cancel()
+        let other = StreamHeadStart(url: URL(string: "http://127.0.0.1:\(server.port)/other")!)
+
+        for headStart in [dead, cancelled, other] {
+            let spy = SourceDelegateSpy()
+            let source = makeSource(port: server.port, delegate: spy, headStart: headStart)
+            source.seek(at: 0)
+            waitUntil(timeout: 3) { spy.bytes > 4 * 4096 }
+            XCTAssertGreaterThan(spy.bytes, 4 * 4096)
+            XCTAssertTrue(spy.errors.isEmpty)
+            source.close()
+        }
     }
 }

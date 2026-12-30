@@ -33,6 +33,9 @@ public class RemoteAudioSource: AudioStreamSource {
     /// The client `streamRequest` belongs to.
     private var streamClient: NetworkingClient
 
+    /// A connection opened before this source existed. Used for the first open only.
+    private var headStart: StreamHeadStart?
+
     private var additionalRequestHeaders: [String: String]
 
     private var parsedHeaderOutput: HTTPHeaderParserOutput?
@@ -118,10 +121,12 @@ public class RemoteAudioSource: AudioStreamSource {
          httpMethod: String?,
          httpBody: Data?,
          underlyingQueue: DispatchQueue,
-         httpHeaders: [String: String])
+         httpHeaders: [String: String],
+         headStart: StreamHeadStart? = nil)
     {
         networkingClient = networking
         streamClient = networking
+        self.headStart = headStart
         metadataStreamProcessor = metadataStreamSource
         self.url = url
         self.httpMethod = httpMethod
@@ -148,7 +153,8 @@ public class RemoteAudioSource: AudioStreamSource {
                      httpMethod: String?,
                      httpBody: Data?,
                      underlyingQueue: DispatchQueue,
-                     httpHeaders: [String: String])
+                     httpHeaders: [String: String],
+                     headStart: StreamHeadStart? = nil)
     {
         let metadataParser = MetadataParser()
         let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
@@ -164,7 +170,8 @@ public class RemoteAudioSource: AudioStreamSource {
                   httpMethod: httpMethod,
                   httpBody: httpBody,
                   underlyingQueue: underlyingQueue,
-                  httpHeaders: httpHeaders)
+                  httpHeaders: httpHeaders,
+                  headStart: headStart)
     }
 
     convenience init(networking: NetworkingClient,
@@ -269,7 +276,9 @@ public class RemoteAudioSource: AudioStreamSource {
             // TLS setup before the first audio, because closing it drops the
             // connection.
             awaitingContentType = true
-            doPerfomOpen(seek: 0)
+            if !openFromHeadStart() {
+                doPerfomOpen(seek: 0)
+            }
         } else {
             awaitingContentType = false
             if mp4Restructure.dataOptimized {
@@ -281,25 +290,46 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
+    /// Takes over the connection that was opened ahead of this source.
+    /// - Returns: False when there is none, or it is no longer usable.
+    private func openFromHeadStart() -> Bool {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        defer { headStart = nil }
+        guard let headStart, headStart.url == url, let (stream, client) = headStart.take() else { return false }
+        use(stream, from: client, openedAt: headStart.openedAt)
+        stream.releaseHeldEvents(to: eventRouter(for: stream))
+        startMonitoringIfNeeded()
+        return true
+    }
+
     private func doPerfomOpen(seek seekOffset: Int) {
         connectionLock.lock(); defer { connectionLock.unlock() }
-        receivedDataOnCurrentConnection = false
-        currentConnectionOpenedAt = .now()
-        lastDataAt = .now()
-        isOpen = true
-        metadataStreamProcessor.delegate = self
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
         let stream = networkingClient.stream(request: urlRequest)
-        streamClient = networkingClient
-        streamRequest = stream
+        use(stream, from: networkingClient, openedAt: .now())
         listen(to: stream)
         startMonitoringIfNeeded()
     }
 
-    /// Starts `stream` and routes its events by the role it has when they arrive,
-    /// so a standby connection can become the playing one without reopening.
+    /// Makes `stream` the connection whose audio is decoded. Call with `connectionLock` held.
+    private func use(_ stream: NetworkDataStream, from client: NetworkingClient, openedAt: DispatchTime) {
+        receivedDataOnCurrentConnection = false
+        currentConnectionOpenedAt = openedAt
+        lastDataAt = .now()
+        isOpen = true
+        metadataStreamProcessor.delegate = self
+        streamClient = client
+        streamRequest = stream
+    }
+
     private func listen(to stream: NetworkDataStream) {
-        stream.responseStream { [weak self, weak stream] event in
+        stream.responseStream(completion: eventRouter(for: stream)).resume()
+    }
+
+    /// Routes the events of `stream` by the role it has when they arrive, so a
+    /// standby connection can become the playing one without reopening.
+    private func eventRouter(for stream: NetworkDataStream) -> NetworkDataStream.StreamCompletion {
+        { [weak self, weak stream] event in
             guard let self, let stream else { return }
             self.connectionLock.lock(); defer { self.connectionLock.unlock() }
             if stream === self.streamRequest {
@@ -307,7 +337,7 @@ public class RemoteAudioSource: AudioStreamSource {
             } else if stream === self.standby?.stream {
                 self.handleStandby(event: event)
             }
-        }.resume()
+        }
     }
 
     private func initialRequest(completion: @escaping () -> Void) {
@@ -577,20 +607,26 @@ public class RemoteAudioSource: AudioStreamSource {
             || contentType.contains("javascript")
     }
 
-    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
+    /// The first request for a stream: from the start, no extra headers.
+    static func plainRequest(for url: URL) -> URLRequest {
         var urlRequest = URLRequest(url: url)
         urlRequest.networkServiceType = .avStreaming
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
         urlRequest.timeoutInterval = 60
+        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
+        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
+        urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        return urlRequest
+    }
+
+    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
+        var urlRequest = Self.plainRequest(for: url)
         urlRequest.httpMethod = httpMethod
         urlRequest.httpBody = httpBody
 
         for header in additionalRequestHeaders {
             urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
         }
-        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
-        urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         if supportsSeek, seekOffset > 0 {
             urlRequest.addValue("bytes=\(seekOffset)-", forHTTPHeaderField: "Range")

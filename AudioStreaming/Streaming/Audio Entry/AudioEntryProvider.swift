@@ -9,6 +9,7 @@ protocol AudioEntryProviding {
     func provideAudioEntry(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioEntry
     func provideAudioEntry(url: URL, headers: [String: String]) -> AudioEntry
     func provideAudioEntry(url: URL) -> AudioEntry
+    func provideAudioEntry(url: URL, headStart: StreamHeadStart) -> AudioEntry
 }
 
 final class AudioEntryProvider: AudioEntryProviding {
@@ -49,13 +50,23 @@ final class AudioEntryProvider: AudioEntryProviding {
         provideAudioEntry(url: url, headers: [:])
     }
     
-    func provideAudioSource(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioStreamSource {
+    func provideAudioEntry(url: URL, headStart: StreamHeadStart) -> AudioEntry {
+        let source = provideAudioSource(url: url, httpMethod: nil, httpBody: nil, headers: [:], headStart: headStart)
+        return AudioEntry(source: source,
+                          entryId: AudioEntryId(id: url.absoluteString),
+                          outputAudioFormat: outputAudioFormat)
+    }
+
+    func provideAudioSource(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String],
+                            headStart: StreamHeadStart? = nil) -> AudioStreamSource
+    {
         let source = RemoteAudioSource(networking: networkingClient,
                                        url: url,
                                        httpMethod: httpMethod,
                                        httpBody: httpBody,
                                        underlyingQueue: underlyingQueue,
-                                       httpHeaders: headers)
+                                       httpHeaders: headers,
+                                       headStart: headStart)
         source.bufferedSeconds = bufferedSeconds
         source.onConnectionReplaced = onConnectionReplaced
         return source

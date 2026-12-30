@@ -35,6 +35,13 @@ final class NetworkDataStream {
 
     private var streamCallback: StreamCompletion?
 
+    /// Events that arrived before anyone listened. Only used after `holdEvents()`,
+    /// and only touched on `underlyingQueue`.
+    private var heldEvents: [ResponseEvent]?
+
+    /// Set before `resume()`, then only touched on `underlyingQueue`.
+    var onFirstData: (@Sendable () -> Void)?
+
     /// The serial queue for all internal async actions.
     private let underlyingQueue: DispatchQueue
     private let id: UUID
@@ -70,6 +77,32 @@ final class NetworkDataStream {
         return self
     }
 
+    /// Keeps every event, in order, until `releaseHeldEvents(to:)`. Call before `resume()`.
+    func holdEvents() -> Self {
+        heldEvents = []
+        return self
+    }
+
+    /// Delivers the held events and then everything that follows to `completion`.
+    func releaseHeldEvents(to completion: @escaping StreamCompletion) {
+        underlyingQueue.async { [weak self] in
+            guard let self, !self.isCancelled else { return }
+            let events = self.heldEvents ?? []
+            self.heldEvents = nil
+            self.streamCallback = completion
+            for event in events {
+                // A handler may cancel the stream, which drops the callback.
+                self.streamCallback?(event)
+            }
+        }
+    }
+
+    /// Whether the connection is already over, for good or for bad.
+    var hasEnded: Bool {
+        guard !isCancelled, let task else { return true }
+        return task.state == .completed || task.state == .canceling
+    }
+
     @discardableResult
     func resume() -> Self {
         guard state.canBecome(.resumed) else { return self }
@@ -96,31 +129,35 @@ final class NetworkDataStream {
 
     func didReceive(response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard let streamCallback = self.streamCallback else { return }
-            streamCallback(.response(response))
+            self?.deliver(.response(response))
         }
     }
 
     func didReceive(data: Data, response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard let streamCallback = self.streamCallback else { return }
-            let streamResponse = Response(response: response, data: data)
-            streamCallback(.stream(.success(streamResponse)))
+            guard let self else { return }
+            self.onFirstData?()
+            self.onFirstData = nil
+            self.deliver(.stream(.success(Response(response: response, data: data))))
         }
     }
 
     func didComplete(with error: Error?, response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard let stream = self.streamCallback else { return }
-            if let error = error {
-                stream(.stream(.failure(error)))
+            if let error {
+                self?.deliver(.stream(.failure(error)))
             } else {
-                let completion = Completion(response: response, error: error)
-                stream(.complete(completion))
+                self?.deliver(.complete(Completion(response: response, error: nil)))
             }
+        }
+    }
+
+    /// Runs on `underlyingQueue`.
+    private func deliver(_ event: ResponseEvent) {
+        if heldEvents != nil {
+            heldEvents?.append(event)
+        } else {
+            streamCallback?(event)
         }
     }
 }
