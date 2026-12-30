@@ -14,6 +14,16 @@ from urllib.parse import urljoin, urlsplit
 
 CUT, GAP, RTT, RUN = 25.0, 1.0, 0.3, 60.0
 
+# Like the player does, avoid waiting on an IPv6 address that does not answer.
+_resolve = socket.getaddrinfo
+
+
+def ipv4_first(*args, **kwargs):
+    return sorted(_resolve(*args, **kwargs), key=lambda r: r[0] != socket.AF_INET)
+
+
+socket.getaddrinfo = ipv4_first
+
 
 class Relay:
     """One upstream station, one player."""
