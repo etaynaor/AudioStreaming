@@ -84,6 +84,9 @@ public class RemoteAudioSource: AudioStreamSource {
     /// its own handling; everything else keeps playing from that same request.
     private var awaitingContentType = false
 
+    /// Makes a new connection go on where the old one stopped. Decoding queue only.
+    private let joiner = LiveStreamJoiner()
+
     // MARK: Standby connection state, guarded by `connectionLock`
 
     /// Guards which connection feeds the decoder. Never held while waiting for
@@ -109,6 +112,11 @@ public class RemoteAudioSource: AudioStreamSource {
     var liveConnectionPolicy = LiveConnectionPolicy()
     /// Seconds of decoded audio left to play. `nil` when nobody can tell.
     var bufferedSeconds: (() -> Double)?
+    /// Called on the decoding queue once a replacement connection has been placed:
+    /// repeated bytes that were dropped, or `nil` when the audio doesn't line up.
+    var onConnectionJoined: ((Int?) -> Void)? {
+        didSet { joiner.onJoin = onConnectionJoined }
+    }
     /// Called when a replacement connection delivers its first audio.
     var onConnectionReplaced: (() -> Void)?
 
@@ -233,6 +241,7 @@ public class RemoteAudioSource: AudioStreamSource {
         icycastHeadersProcessor.reset()
         shouldTryParsingIcycastHeaders = false
 
+        addStreamOperation { [weak self] in self?.joiner.reset() }
         performOpen(seek: offset)
     }
 
@@ -528,6 +537,7 @@ public class RemoteAudioSource: AudioStreamSource {
         metadataStreamProcessor.reset()
         icycastHeadersProcessor.reset()
         shouldTryParsingIcycastHeaders = false
+        addStreamOperation { [weak self] in self?.joiner.connectionReplaced() }
         doPerfomOpen(seek: 0)
     }
 
@@ -535,14 +545,17 @@ public class RemoteAudioSource: AudioStreamSource {
     /// - Parameter data: The audio to be processed
     /// - Returns: An `Int` value representing the amount of audio data bytes.
     private func processAudio(data: Data) -> Int {
+        var audio = data
         if metadataStreamProcessor.canProcessMetadata {
-            let extractedAudioData = metadataStreamProcessor.processMetadata(data: data)
-            delegate?.dataAvailable(source: self, data: extractedAudioData)
-            return extractedAudioData.count
-        } else {
-            delegate?.dataAvailable(source: self, data: data)
-            return data.count
+            audio = metadataStreamProcessor.processMetadata(data: data)
         }
+        if isLiveStream {
+            audio = joiner.process(audio)
+        }
+        if !audio.isEmpty {
+            delegate?.dataAvailable(source: self, data: audio)
+        }
+        return audio.count
     }
 
     private func parseResponseHeader(response: HTTPURLResponse?) {
@@ -853,6 +866,7 @@ public class RemoteAudioSource: AudioStreamSource {
             guard let self else { return }
             self.relativePosition = 0
             self.seekOffset = 0
+            self.joiner.connectionReplaced()
             self.metadataStreamProcessor.reset()
             self.icycastHeadersProcessor.reset()
             self.shouldTryParsingIcycastHeaders = false

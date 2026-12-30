@@ -152,6 +152,14 @@ open class AudioPlayer {
         decodedAudioFilterProcessor
     }
 
+    /// Called on a background queue when a live stream continues over a new connection:
+    /// how many already decoded bytes were dropped to continue exactly where the old one
+    /// stopped, or `nil` when the two didn't line up. Set it before `play`.
+    public var onLiveConnectionJoined: ((_ repeatedBytes: Int?) -> Void)? {
+        get { entryProvider.onConnectionJoined }
+        set { entryProvider.onConnectionJoined = newValue }
+    }
+
     /// An `AVAudioFormat` object for the canonical audio stream
     private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
 
@@ -180,7 +188,7 @@ open class AudioPlayer {
     private let serializationQueue: DispatchQueue
     public let sourceQueue: DispatchQueue
 
-    private let entryProvider: AudioEntryProviding
+    private let entryProvider: AudioEntryProvider
 
     var entriesQueue: PlayerQueueEntries
     

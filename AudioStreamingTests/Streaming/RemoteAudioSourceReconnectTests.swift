@@ -37,6 +37,8 @@ private final class LocalLiveStreamServer {
     /// Number of chunks to send on each streaming connection before dropping it, by connection index.
     private let chunksBeforeDrop: (Int) -> Int?
     private let drop: Drop
+    /// The audio of a chunk, by connection index and chunk number.
+    private let chunk: (Int, Int) -> Data
     private var streamingConnectionIndex = 0
 
     var requests: [Request] {
@@ -47,8 +49,10 @@ private final class LocalLiveStreamServer {
     var port: UInt16 { listener.port?.rawValue ?? 0 }
 
     init(drop: Drop, contentLength: Int? = nil, contentType: String = "audio/mpeg",
+         chunk: @escaping (Int, Int) -> Data = { _, _ in Data(repeating: 0x55, count: 4096) },
          chunksBeforeDrop: @escaping (Int) -> Int?) throws {
         self.drop = drop
+        self.chunk = chunk
         self.contentLength = contentLength
         self.contentType = contentType
         self.chunksBeforeDrop = chunksBeforeDrop
@@ -97,20 +101,21 @@ private final class LocalLiveStreamServer {
             // cancels it; only full requests count as streaming connections.
             let isProbe = head.contains("Range: bytes=0-1")
             let limit: Int?
+            var index = 0
             if isProbe {
                 limit = nil
             } else {
                 self.lock.lock()
-                let index = self.streamingConnectionIndex
+                index = self.streamingConnectionIndex
                 self.streamingConnectionIndex += 1
                 self.lock.unlock()
                 limit = self.chunksBeforeDrop(index)
             }
-            self.sendChunks(on: connection, sent: 0, limit: limit)
+            self.sendChunks(on: connection, index: index, sent: 0, limit: limit)
         }
     }
 
-    private func sendChunks(on connection: NWConnection, sent: Int, limit: Int?) {
+    private func sendChunks(on connection: NWConnection, index: Int, sent: Int, limit: Int?) {
         if let limit, sent >= limit {
             switch drop {
             case .clean:
@@ -122,16 +127,15 @@ private final class LocalLiveStreamServer {
                 break
             case let .pause(seconds):
                 queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
-                    self?.sendChunks(on: connection, sent: sent, limit: nil)
+                    self?.sendChunks(on: connection, index: index, sent: sent, limit: nil)
                 }
             }
             return
         }
-        let chunk = Data(repeating: 0x55, count: 4096)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+        connection.send(content: chunk(index, sent), completion: .contentProcessed { [weak self] error in
             guard error == nil else { return }
             self?.queue.asyncAfter(deadline: .now() + .milliseconds(20)) {
-                self?.sendChunks(on: connection, sent: sent + 1, limit: limit)
+                self?.sendChunks(on: connection, index: index, sent: sent + 1, limit: limit)
             }
         })
     }
@@ -140,12 +144,13 @@ private final class LocalLiveStreamServer {
 private final class SourceDelegateSpy: AudioStreamSourceDelegate {
     private let lock = NSLock()
     private(set) var bytes = 0
+    private(set) var audio = Data()
     private(set) var endOfFileCount = 0
     private(set) var errors: [Error] = []
     var onEndOfFile: (() -> Void)?
 
     func dataAvailable(source _: CoreAudioStreamSource, data: Data) {
-        lock.lock(); bytes += data.count; lock.unlock()
+        lock.lock(); bytes += data.count; audio.append(data); lock.unlock()
     }
 
     func errorOccurred(source _: CoreAudioStreamSource, error: Error) {
@@ -558,6 +563,43 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
         let policy = LiveConnectionPolicy()
         XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 0.5), 2.5)
         XCTAssertEqual(policy.connectTimeout(attempt: 1, slowestConnect: 8), 12)
+    }
+
+    /// What every listener of a station hears: chunk `number` is always the same.
+    private static func broadcast(_ number: Int) -> Data {
+        var value = UInt32(truncatingIfNeeded: number &+ 1) &* 2_654_435_761
+        return Data((0 ..< 4096).map { _ in
+            value = value &* 1_664_525 &+ 1_013_904_223
+            return UInt8(truncatingIfNeeded: value >> 24)
+        })
+    }
+
+    /// A new connection starts a little in the past, and playback goes on exactly
+    /// where the old one stopped, however the old one was lost.
+    func testNewConnectionContinuesWhereTheOldOneStopped() throws {
+        for drop in [LocalLiveStreamServer.Drop.clean, .abrupt, .silent] {
+            let server = try LocalLiveStreamServer(
+                drop: drop,
+                chunk: { index, sent in Self.broadcast(index == 0 ? sent : 12 + sent) },
+                chunksBeforeDrop: { index in index == 0 ? 20 : nil }
+            )
+            server.start()
+            let spy = SourceDelegateSpy()
+            let source = makeSource(port: server.port, delegate: spy, network: NetStatusStub())
+            source.healthyConnectionSeconds = 0.2
+            var joins: [Int?] = []
+            source.onConnectionJoined = { joins.append($0) }
+            source.seek(at: 0)
+
+            waitUntil(timeout: 6) { spy.bytes > 40 * 4096 }
+            source.close()
+
+            let expected = (0 ..< 60).reduce(into: Data()) { $0.append(Self.broadcast($1)) }
+            XCTAssertGreaterThan(spy.bytes, 40 * 4096, "\(drop)")
+            XCTAssertEqual(spy.audio, expected.prefix(spy.audio.count), "nothing repeated or missing after \(drop)")
+            XCTAssertEqual(joins.count, 1, "\(drop)")
+            server.stop()
+        }
     }
 
     /// A connection taken over from a head start gets the same help when it goes quiet.

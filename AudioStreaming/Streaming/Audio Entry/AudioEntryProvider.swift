@@ -18,6 +18,8 @@ final class AudioEntryProvider: AudioEntryProviding {
     private let outputAudioFormat: AVAudioFormat
     private let bufferedSeconds: (() -> Double)?
     private let onConnectionReplaced: (() -> Void)?
+    /// Set before the first entry is made.
+    var onConnectionJoined: ((Int?) -> Void)?
 
     init(networkingClient: NetworkingClient,
          underlyingQueue: DispatchQueue,
@@ -69,6 +71,7 @@ final class AudioEntryProvider: AudioEntryProviding {
                                        headStart: headStart)
         source.bufferedSeconds = bufferedSeconds
         source.onConnectionReplaced = onConnectionReplaced
+        source.onConnectionJoined = onConnectionJoined
         return source
     }
 
