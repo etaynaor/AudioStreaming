@@ -225,7 +225,7 @@ final class RemoteAudioSourceReconnectTests: XCTestCase {
             metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
             icycastHeadersProcessor: IcycastHeadersProcessor(),
             netStatusProvider: network,
-            retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil),
+            retrier: Retrier(firstInterval: 1, maxInterval: 5, underlyingQueue: nil),
             url: liveURL(port: port),
             httpMethod: nil,
             httpBody: nil,

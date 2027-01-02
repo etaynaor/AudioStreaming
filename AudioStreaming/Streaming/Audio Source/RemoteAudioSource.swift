@@ -77,6 +77,9 @@ public class RemoteAudioSource: AudioStreamSource {
     /// A connection that lived at least this long counts as healthy, so its
     /// loss is reconnected immediately instead of after the retrier's delay.
     var healthyConnectionSeconds: Double = 10
+    /// A connection that gave audio for at least this long was not a refusal, so
+    /// the wait before the next retry starts over.
+    var acceptedConnectionSeconds: Double = 3
     /// How many short-lived connections in a row may still be reconnected.
     var maxRapidReconnects = 3
 
@@ -168,7 +171,7 @@ public class RemoteAudioSource: AudioStreamSource {
         let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
         let netStatusProvider = NetStatusService(network: NWPathMonitor())
         let icyheaderProcessor = IcycastHeadersProcessor()
-        let retrierTimeout = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil)
+        let retrierTimeout = Retrier(firstInterval: 1, maxInterval: 5, underlyingQueue: nil)
         self.init(networking: networking,
                   metadataStreamSource: metadataProcessor,
                   icycastHeadersProcessor: icyheaderProcessor,
@@ -491,9 +494,12 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private var currentConnectionWasHealthy: Bool {
+        currentConnectionGaveAudio(forAtLeast: healthyConnectionSeconds)
+    }
+
+    private func currentConnectionGaveAudio(forAtLeast seconds: Double) -> Bool {
         guard receivedDataOnCurrentConnection, let openedAt = currentConnectionOpenedAt else { return false }
-        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - openedAt.uptimeNanoseconds) / 1_000_000_000
-        return elapsed >= healthyConnectionSeconds
+        return openedAt.secondsUntilNow >= seconds
     }
 
     private func canReconnectAfterConnectionEnded() -> Bool {
@@ -505,8 +511,12 @@ public class RemoteAudioSource: AudioStreamSource {
     ///
     /// A connection that had been delivering audio for a while is reopened at
     /// once: decoded audio is still playing, and every moment spent waiting eats
-    /// into that cushion. Short-lived connections use the retrier's backoff.
+    /// into that cushion. Short-lived connections use the retrier's backoff, which
+    /// keeps growing while the server refuses or closes at once.
     private func reconnectAfterConnectionLoss() {
+        if currentConnectionGaveAudio(forAtLeast: min(acceptedConnectionSeconds, healthyConnectionSeconds)) {
+            retrierTimeout.reset()
+        }
         if currentConnectionWasHealthy {
             rapidReconnectCount = 0
             retrierTimeout.cancel()
@@ -669,10 +679,16 @@ public class RemoteAudioSource: AudioStreamSource {
         retrierTimeout.retry { [weak self] in
             guard let self = self else { return }
             self.underlyingQueue.async { [weak self] in
-                guard let self, !self.promoteStandby() else { return }
+                guard let self, self.isStillOpen, !self.promoteStandby() else { return }
                 self.reconnect()
             }
         }
+    }
+
+    /// False once the source was closed while a retry was on its way.
+    private var isStillOpen: Bool {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        return isOpen
     }
 
     // MARK: - Standby connection
@@ -732,6 +748,19 @@ public class RemoteAudioSource: AudioStreamSource {
         let wasLost = lostConnectivity
         lastConnection = connection
         lostConnectivity = false
+        if wasLost || (previous != nil && previous != connection) {
+            // Earlier failures say nothing about the new path.
+            retrierTimeout.reset()
+            if retrierTimeout.isWaiting {
+                retrierTimeout.cancel()
+                discardStandby()
+                underlyingQueue.async { [weak self] in
+                    guard let self, self.isStillOpen else { return }
+                    self.reconnect()
+                }
+                return
+            }
+        }
         // Joining Wi-Fi leaves the mobile connection working, so nothing to replace.
         var joinedWifi = false
         if case .wifi = connection { joinedWifi = true }
@@ -767,7 +796,9 @@ public class RemoteAudioSource: AudioStreamSource {
             return
         }
 
-        guard DispatchTime.now() >= nextStandbyAllowedAt else { return }
+        // While a retry waits there is no connection to replace, and a second one
+        // would only ask the same server sooner.
+        guard !retrierTimeout.isWaiting, DispatchTime.now() >= nextStandbyAllowedAt else { return }
         let buffered = bufferedSeconds?() ?? 0
         let isDue: Bool
         if !receivedDataOnCurrentConnection {
@@ -841,6 +872,7 @@ public class RemoteAudioSource: AudioStreamSource {
     private func promoteStandby() -> Bool {
         connectionLock.lock(); defer { connectionLock.unlock() }
         guard isOpen, let standby else { return false }
+        if standby.hasAudio { retrierTimeout.reset() }
         self.standby = nil
         standbyAttempts = 0
         nextStandbyAllowedAt = .now()

@@ -20,6 +20,8 @@ final class AudioEntryProvider: AudioEntryProviding {
     private let onConnectionReplaced: (() -> Void)?
     /// Set before the first entry is made.
     var onConnectionJoined: ((Int?) -> Void)?
+    /// Applies to entries made from then on.
+    var spacesOutReconnects = false
 
     init(networkingClient: NetworkingClient,
          underlyingQueue: DispatchQueue,
@@ -72,6 +74,7 @@ final class AudioEntryProvider: AudioEntryProviding {
         source.bufferedSeconds = bufferedSeconds
         source.onConnectionReplaced = onConnectionReplaced
         source.onConnectionJoined = onConnectionJoined
+        source.retrierTimeout.startsAtLongestWait = spacesOutReconnects
         return source
     }
 

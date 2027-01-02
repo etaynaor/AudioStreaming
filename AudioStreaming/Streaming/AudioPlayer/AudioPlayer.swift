@@ -160,6 +160,14 @@ open class AudioPlayer {
         set { entryProvider.onConnectionJoined = newValue }
     }
 
+    /// Waits as long as it ever would before every retry of a refused connection,
+    /// instead of starting with short waits. For a stream that another player has
+    /// just been refused by. Set it before `play`.
+    public var spacesOutReconnects: Bool {
+        get { entryProvider.spacesOutReconnects }
+        set { entryProvider.spacesOutReconnects = newValue }
+    }
+
     /// An `AVAudioFormat` object for the canonical audio stream
     private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
 
